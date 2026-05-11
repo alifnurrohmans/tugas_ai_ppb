@@ -1,11 +1,11 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:io'; // Tambahan untuk deteksi OS (Android/iOS)
 import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart'; // Tambahan untuk WriteBuffer
 import 'package:flutter/material.dart';
 import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart';
-import 'package:ultralytics_yolo/ultralytics_yolo.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 late final List<CameraDescription> cameras;
@@ -22,35 +22,34 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Edge Object Detector',
-      theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blue),
-      home: const CameraObjectDetectionScreen(),
+      title: 'Object Detection',
+      theme: ThemeData.dark(useMaterial3: true),
+      home: const YOLODetectionScreen(),
     );
   }
 }
 
-class CameraObjectDetectionScreen extends StatefulWidget {
-  const CameraObjectDetectionScreen({super.key});
+class YOLODetectionScreen extends StatefulWidget {
+  const YOLODetectionScreen({super.key});
 
   @override
-  State<CameraObjectDetectionScreen> createState() => _CameraObjectDetectionScreenState();
+  State<YOLODetectionScreen> createState() => _YOLODetectionScreenState();
 }
 
-class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScreen> {
+class _YOLODetectionScreenState extends State<YOLODetectionScreen> {
   CameraController? _controller;
   late final ObjectDetector _objectDetector;
   bool _isDetecting = false;
   List<DetectedObject> _objects = [];
   Size? _imageSize;
 
-  // New UI / state
-  int _selectedCameraIndex = 0;
-  bool _torchEnabled = false;
-  double _detectionThreshold = 0.3; // 0.0 - 1.0
-  int _inferenceMs = 0;
   double _fps = 0.0;
   int _framesSinceLast = 0;
   DateTime _lastFpsTime = DateTime.now();
+  int _inferenceMs = 0;
+  double _confidenceThreshold = 0.3;
+  int _selectedCameraIndex = 0;
+  bool _torchEnabled = false;
 
   @override
   void initState() {
@@ -68,7 +67,6 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
     final status = await Permission.camera.request();
     if (!status.isGranted) return;
 
-    // Prefer back camera if available
     final backIndex = cameras.indexWhere((c) => c.lensDirection == CameraLensDirection.back);
     _selectedCameraIndex = backIndex >= 0 ? backIndex : 0;
 
@@ -86,7 +84,8 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
       camera,
       ResolutionPreset.medium,
       enableAudio: false,
-      imageFormatGroup: ImageFormatGroup.yuv420,
+      // PERBAIKAN: Gunakan format yang spesifik untuk OS agar ML Kit bisa baca
+      imageFormatGroup: Platform.isAndroid ? ImageFormatGroup.nv21 : ImageFormatGroup.bgra8888,
     );
 
     await _controller!.initialize();
@@ -108,20 +107,7 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
       _torchEnabled = !_torchEnabled;
       await _controller!.setFlashMode(_torchEnabled ? FlashMode.torch : FlashMode.off);
       setState(() {});
-    } catch (_) {
-      // ignore
-    }
-  }
-
-  Future<void> _capturePicture() async {
-    if (_controller == null || !_controller!.value.isInitialized) return;
-    try {
-      final file = await _controller!.takePicture();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Captured: ${file.path}')));
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Capture failed: $e')));
-    }
+    } catch (_) {}
   }
 
   void _processCameraImage(CameraImage image) async {
@@ -129,26 +115,28 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
     _isDetecting = true;
 
     try {
-      final totalBytes = image.planes.fold<int>(0, (sum, p) => sum + p.bytes.length);
-      final bytes = Uint8List(totalBytes);
-      var offset = 0;
+      // PERBAIKAN: Cara extract byte gambar yang aman untuk ML Kit menggunakan WriteBuffer
+      final WriteBuffer allBytes = WriteBuffer();
       for (final Plane plane in image.planes) {
-        bytes.setRange(offset, offset + plane.bytes.length, plane.bytes);
-        offset += plane.bytes.length;
+        allBytes.putUint8List(plane.bytes);
       }
+      final bytes = allBytes.done().buffer.asUint8List();
 
       final Size imageSize = Size(image.width.toDouble(), image.height.toDouble());
       _imageSize = imageSize;
 
       final cameraDesc = _controller!.description;
       final rotation = InputImageRotationValue.fromRawValue(cameraDesc.sensorOrientation) ?? InputImageRotation.rotation0deg;
-      final format = InputImageFormatValue.fromRawValue(image.format.raw) ?? InputImageFormat.yuv_420_888;
+      
+      // Deteksi format otomatis
+      final format = InputImageFormatValue.fromRawValue(image.format.raw) ?? 
+          (Platform.isAndroid ? InputImageFormat.nv21 : InputImageFormat.bgra8888);
 
       final metadata = InputImageMetadata(
         size: imageSize,
         rotation: rotation,
         format: format,
-        bytesPerRow: image.planes.isNotEmpty ? image.planes[0].bytesPerRow : image.width,
+        bytesPerRow: image.planes.first.bytesPerRow,
       );
 
       final inputImage = InputImage.fromBytes(bytes: bytes, metadata: metadata);
@@ -157,20 +145,11 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
       final objects = await _objectDetector.processImage(inputImage);
       final detectMs = DateTime.now().difference(detectStart).inMilliseconds;
 
-      // Debug logging to help verify detections on-device
-      if (objects.isNotEmpty) {
-        print('DETECT: ${objects.length} object(s) detected');
-        for (final o in objects) {
-          final labels = o.labels.map((l) => '${l.text}:${(l.confidence * 100).toStringAsFixed(0)}%').join(', ');
-          print('  bbox=${o.boundingBox} labels=[$labels]');
-        }
-      }
-
       final now = DateTime.now();
       _framesSinceLast++;
       final elapsed = now.difference(_lastFpsTime).inMilliseconds;
       if (elapsed >= 1000) {
-        _fps = (_framesSinceLast * 1000) / (elapsed);
+        _fps = (_framesSinceLast * 1000) / elapsed;
         _framesSinceLast = 0;
         _lastFpsTime = now;
       }
@@ -182,7 +161,8 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
         });
       }
     } catch (e) {
-      // ignore frame errors
+      // Tampilkan error di console jika gagal
+      debugPrint('🔥 ERROR DETEKSI ML KIT: $e');
     } finally {
       _isDetecting = false;
     }
@@ -198,15 +178,22 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Edge Object Detector'), actions: [
-        IconButton(
-          tooltip: 'Open YOLO detector',
-          icon: const Icon(Icons.bolt),
-          onPressed: () {
-            Navigator.of(context).push(MaterialPageRoute(builder: (_) => const YOLODetection()));
-          },
-        )
-      ]),
+      appBar: AppBar(
+        title: const Text('Object Detection'),
+        backgroundColor: Colors.black54,
+        elevation: 0,
+        actions: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Center(
+              child: Text(
+                '${_fps.toStringAsFixed(1)} FPS',
+                style: const TextStyle(color: Colors.greenAccent, fontSize: 16, fontWeight: FontWeight.bold),
+              ),
+            ),
+          ),
+        ],
+      ),
       body: _controller == null || !_controller!.value.isInitialized
           ? const Center(child: CircularProgressIndicator())
           : Stack(
@@ -214,87 +201,93 @@ class _CameraObjectDetectionScreenState extends State<CameraObjectDetectionScree
               children: [
                 CameraPreview(_controller!),
                 if (_imageSize != null)
-                  CustomPaint(
-                    painter: ObjectDetectorPainter(_objects, _imageSize!, _controller!, _detectionThreshold),
+                  Positioned.fill(
+                    child: CustomPaint(
+                      painter: ObjectDetectorPainter(_objects, _imageSize!, _controller!, _confidenceThreshold),
+                    ),
                   ),
-
-                // Top-left info panel
                 Positioned(
-                  left: 8,
-                  top: 8,
+                  left: 12,
+                  top: 12,
                   child: Container(
-                    padding: const EdgeInsets.all(6),
-                    decoration: BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.circular(6)),
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('Cam: ${_controller!.description.lensDirection.name}', style: const TextStyle(color: Colors.white, fontSize: 12)),
-                        Text('FPS: ${_fps.toStringAsFixed(1)}', style: const TextStyle(color: Colors.white, fontSize: 12)),
-                        Text('Infer: $_inferenceMs ms', style: const TextStyle(color: Colors.white, fontSize: 12)),
-                        Text('Objects: ${_objects.length}', style: const TextStyle(color: Colors.white, fontSize: 12)),
+                        Text(
+                          'Camera: ${_controller!.description.lensDirection.name}',
+                          style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                        ),
+                        Text(
+                          'Objects: ${_objects.length}',
+                          style: const TextStyle(color: Colors.greenAccent, fontSize: 13, fontWeight: FontWeight.bold),
+                        ),
+                        Text(
+                          'Infer: ${_inferenceMs}ms',
+                          style: const TextStyle(color: Colors.yellow, fontSize: 12),
+                        ),
                       ],
                     ),
                   ),
                 ),
-
-                // Top-right controls
                 Positioned(
-                  right: 8,
-                  top: 8,
+                  right: 12,
+                  top: 12,
                   child: Column(
                     children: [
                       FloatingActionButton.small(
-                        heroTag: 'switch',
+                        heroTag: 'switch_camera',
                         onPressed: _switchCamera,
+                        backgroundColor: Colors.blue.shade700,
                         child: const Icon(Icons.cameraswitch),
                       ),
                       const SizedBox(height: 8),
                       FloatingActionButton.small(
-                        heroTag: 'flash',
+                        heroTag: 'torch',
                         onPressed: _toggleFlash,
-                        backgroundColor: _torchEnabled ? Colors.amber : null,
+                        backgroundColor: _torchEnabled ? Colors.amber : Colors.blue.shade700,
                         child: const Icon(Icons.flash_on),
-                      ),
-                      const SizedBox(height: 8),
-                      FloatingActionButton.small(
-                        heroTag: 'capture',
-                        onPressed: _capturePicture,
-                        child: const Icon(Icons.camera_alt),
                       ),
                     ],
                   ),
                 ),
-
-                // Bottom threshold slider
                 Positioned(
                   left: 16,
                   right: 16,
-                  bottom: 24,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                        decoration: BoxDecoration(color: Colors.black45, borderRadius: BorderRadius.circular(8)),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.filter_alt, color: Colors.white, size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Slider(
-                                value: _detectionThreshold,
-                                min: 0.0,
-                                max: 1.0,
-                                divisions: 20,
-                                label: '${(_detectionThreshold * 100).toStringAsFixed(0)}%',
-                                onChanged: (v) => setState(() => _detectionThreshold = v),
-                              ),
-                            ),
-                            Text('${(_detectionThreshold * 100).toStringAsFixed(0)}%', style: const TextStyle(color: Colors.white)),
-                          ],
+                  bottom: 20,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.filter_alt, color: Colors.yellowAccent, size: 20),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Slider(
+                            value: _confidenceThreshold,
+                            min: 0.0,
+                            max: 1.0,
+                            divisions: 20,
+                            label: '${(_confidenceThreshold * 100).toStringAsFixed(0)}%',
+                            onChanged: (value) {
+                              setState(() => _confidenceThreshold = value);
+                            },
+                          ),
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 8),
+                        Text(
+                          '${(_confidenceThreshold * 100).toStringAsFixed(0)}%',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -313,18 +306,18 @@ class ObjectDetectorPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()..style = PaintingStyle.stroke..strokeWidth = 2.0..color = Colors.red;
-    final textStyle = TextStyle(color: Colors.yellow, fontSize: 14, backgroundColor: Colors.black54);
+    final paint = Paint()..style = PaintingStyle.stroke..strokeWidth = 3.0;
+    final textStyle = const TextStyle(
+      color: Colors.white,
+      fontSize: 16,
+      fontWeight: FontWeight.bold,
+      backgroundColor: Colors.black87,
+    );
 
-    // Improved mapping: use the camera preview size when available.
-    // The CameraPreview typically scales the preview to cover the widget
-    // (cropping one axis). We compute a cover-fit transform so boxes
-    // map correctly to the visible preview area.
     final preview = controller.value.previewSize ?? imageSize;
     double previewW = preview.width;
     double previewH = preview.height;
 
-    // If preview orientation differs from widget orientation, swap dims.
     final bool widgetIsPortrait = size.height > size.width;
     final bool previewIsPortrait = previewH > previewW;
     if (widgetIsPortrait != previewIsPortrait) {
@@ -333,7 +326,6 @@ class ObjectDetectorPainter extends CustomPainter {
       previewH = tmp;
     }
 
-    // Use cover scale (same as BoxFit.cover used by CameraPreview)
     final double scale = math.max(size.width / previewW, size.height / previewH);
     final double scaledPreviewW = previewW * scale;
     final double scaledPreviewH = previewH * scale;
@@ -344,13 +336,11 @@ class ObjectDetectorPainter extends CustomPainter {
     for (final obj in objects) {
       final rect = obj.boundingBox;
 
-      // map from image coordinates to scaled preview coordinates
       double left = rect.left * scale - dx;
       double top = rect.top * scale - dy;
       double right = rect.right * scale - dx;
       double bottom = rect.bottom * scale - dy;
 
-      // Mirror horizontally for front camera preview
       if (isFront) {
         final l = left;
         final r = right;
@@ -358,7 +348,6 @@ class ObjectDetectorPainter extends CustomPainter {
         right = size.width - l;
       }
 
-      // Clamp to widget bounds (avoid drawing outside canvas)
       left = left.clamp(0.0, size.width);
       right = right.clamp(0.0, size.width);
       top = top.clamp(0.0, size.height);
@@ -366,20 +355,28 @@ class ObjectDetectorPainter extends CustomPainter {
 
       final r = Rect.fromLTRB(left, top, right, bottom);
 
-      // Color by label confidence (if available)
       Color boxColor = Colors.red;
       double conf = 0.0;
       if (obj.labels.isNotEmpty) {
         conf = obj.labels.first.confidence;
       }
+      
+      // Jika confidence di bawah batas (slider UI), jangan digambar
+      if (conf > 0 && conf < threshold) continue;
+
       if (conf >= 0.75) {
         boxColor = Colors.green;
       } else if (conf >= 0.5) {
+        boxColor = Colors.yellow;
+      } else if (conf >= 0.3) {
         boxColor = Colors.orange;
       }
 
       final boxPaint = paint..color = boxColor;
       canvas.drawRect(r, boxPaint);
+
+      final bgPaint = Paint()..color = boxColor.withAlpha(80);
+      canvas.drawRect(r, bgPaint);
 
       String labelText = '';
       if (obj.labels.isNotEmpty && obj.labels.first.confidence >= threshold) {
@@ -389,55 +386,13 @@ class ObjectDetectorPainter extends CustomPainter {
 
       if (labelText.isNotEmpty) {
         final textSpan = TextSpan(text: labelText, style: textStyle);
-        final tp = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-        tp.layout(minWidth: 0, maxWidth: size.width);
-        tp.paint(canvas, Offset(left, top - tp.height - 2));
+        final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
+        textPainter.layout(minWidth: 0, maxWidth: size.width);
+        textPainter.paint(canvas, Offset(left + 2, top - textPainter.height - 2));
       }
     }
   }
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
-}
-
-// --- YOLO screen using ultralytics_yolo package ---
-class YOLODetection extends StatefulWidget {
-  const YOLODetection({super.key});
-
-  @override
-  State<YOLODetection> createState() => _YOLODetectionState();
-}
-
-class _YOLODetectionState extends State<YOLODetection> {
-  List<YOLOResult> _detections = [];
-  double _fps = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('${_detections.length} objects'),
-        backgroundColor: Colors.black54,
-        actions: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Center(child: Text('${_fps.toStringAsFixed(1)} FPS', style: const TextStyle(color: Colors.greenAccent))),
-          )
-        ],
-      ),
-      body: YOLOView(
-        modelPath: 'assets/models/yolo11n_int8.tflite',
-        confidenceThreshold: 0.5,
-        iouThreshold: 0.45,
-        lensFacing: LensFacing.back,
-        showOverlays: true,
-        onResult: (results) {
-          setState(() => _detections = results);
-        },
-        onPerformanceMetrics: (metrics) {
-          setState(() => _fps = metrics.fps);
-        },
-      ),
-    );
-  }
 }
